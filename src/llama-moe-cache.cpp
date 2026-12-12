@@ -163,6 +163,10 @@ struct moe_cache_lru {
         for (int32_t il : layers) {
             clock[il] += n_tokens;
         }
+        // More read-only chunks of the same prompt must keep the order set at reset.
+        if (!reset && std::all_of(crf.begin(), crf.end(), [](float x) { return x == 0.0f; })) {
+            return;
+        }
         std::vector<int32_t> unused;
         std::vector<std::pair<int64_t, int32_t>> used; // eviction rank, slot
         for (int32_t s = 0; s < n_slots; ++s) {

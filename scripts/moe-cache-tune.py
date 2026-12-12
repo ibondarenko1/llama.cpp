@@ -203,6 +203,8 @@ class ClassLRU:
             self.crf.clear()
         for il in self.clock:
             self.clock[il] += n_tokens
+        if not reset and not self.crf:
+            return
 
         def rank(s):
             key = self.key_of[s]
