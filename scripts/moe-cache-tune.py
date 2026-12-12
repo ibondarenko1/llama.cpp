@@ -324,7 +324,7 @@ class Sequences:
         """returns (reset, prompt tokens that count as time)"""
         span = {flat[i]: (flat[i + 1], flat[i + 2]) for i in range(0, len(flat), 3)}
         start = any(s not in self.seqs or first + MAX_BATCH < self.seqs[s][0] for s, (first, _) in span.items())
-        other = len(span) > 1 or any(s not in span and self.n_ubatch - u < N_UBATCH_ACTIVE for s, (_, u) in self.seqs.items())
+        other = len(span) > 1 or any(s not in span and self.n_ubatch - u <= N_UBATCH_ACTIVE for s, (_, u) in self.seqs.items())
         for s, (_, last) in span.items():
             self.seqs[s] = (last + 1, self.n_ubatch)
         self.n_ubatch += 1

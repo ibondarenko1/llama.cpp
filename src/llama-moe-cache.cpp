@@ -1601,7 +1601,7 @@ struct llama_moe_cache::impl {
         }
         bool other = false;
         for (const auto & [seq, st] : seqs) {
-            other = other || (span.count(seq) == 0 && n_ubatch - st.ubatch < n_ubatch_active);
+            other = other || (span.count(seq) == 0 && n_ubatch - st.ubatch <= n_ubatch_active);
         }
         other = other || span.size() > 1;
         for (const auto & [seq, pos] : span) {
