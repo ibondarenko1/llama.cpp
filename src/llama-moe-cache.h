@@ -8,6 +8,7 @@
 
 struct llama_model;
 struct llm_graph_context;
+struct llama_ubatch;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -82,6 +83,9 @@ public:
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
+
+    // called before the inputs of each ubatch are set
+    void begin_ubatch(const llama_ubatch & ubatch);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

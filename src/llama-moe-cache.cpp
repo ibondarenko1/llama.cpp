@@ -152,6 +152,50 @@ struct moe_cache_lru {
         return std::exp2(-d/crf_half_life);
     }
 
+    // a prompt of n_tokens that the cache does not see: its tokens count as time for the layers
+    // reset forgets the CRF of all experts, for a prompt that starts another conversation
+    // each slot then moves to the list of the class of its CRF decayed to now, the oldest first
+    void prompt(const std::vector<int32_t> & layers, int64_t n_tokens, bool reset) {
+        if (reset) {
+            std::fill(crf.begin(), crf.end(), 0.0f);
+        }
+        for (int32_t il : layers) {
+            clock[il] += n_tokens;
+        }
+        std::vector<int32_t> unused;
+        std::vector<std::pair<int64_t, int32_t>> used; // age, slot
+        for (int32_t s = 0; s < n_slots; ++s) {
+            if (key_of[s] < 0) {
+                unused.push_back(s);
+            } else {
+                used.push_back({ clock[key_layer(key_of[s])] - last_use[key_of[s]], s });
+            }
+        }
+        std::stable_sort(used.begin(), used.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+        for (int c = 0; c < n_class; ++c) {
+            head[c] = -1;
+            tail[c] = -1;
+        }
+        auto append = [&](int32_t s, int c) {
+            prev[s] = tail[c];
+            next[s] = -1;
+            if (tail[c] >= 0) {
+                next[tail[c]] = s;
+            } else {
+                head[c] = s;
+            }
+            tail[c]    = s;
+            list_of[s] = (int8_t) c;
+        };
+        for (int32_t s : unused) {
+            append(s, 0); // the empty slots lead list 0
+        }
+        for (const auto & [age, s] : used) {
+            const float x = crf[key_of[s]]*decay(age);
+            append(s, x >= 1.0f ? class_of_crf(x) : 0);
+        }
+    }
+
     // an unused key gets 1 because crf[key] is 0 prior to first use
     // fma rounds the same on the host and on the device, a separate multiply and add may or may not be contracted
     void use(int32_t il, int32_t key) {
@@ -1005,6 +1049,9 @@ struct llama_moe_cache::impl {
     // tokens per ubatch that look up and fill the cache within the graph (see build_lookup)
     static constexpr int64_t max_in_graph = 8;
 
+    // a sequence seen in the last n_ubatch_active ubatches is active (see begin_ubatch)
+    static constexpr int64_t n_ubatch_active = 8;
+
     int32_t n_expert_used;
 
     stats stats_small; // up to 8 tokens per ubatch
@@ -1031,6 +1078,14 @@ struct llama_moe_cache::impl {
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
+
+    // per sequence: the position after its last token and the last ubatch that had it (see begin_ubatch)
+    struct seq_state {
+        llama_pos end;
+        int64_t   ubatch;
+    };
+    std::map<llama_seq_id, seq_state> seqs;
+    int64_t n_ubatch = 0;
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -1479,15 +1534,17 @@ struct llama_moe_cache::impl {
         return devices[groups[layers[il].ig].id].backend;
     }
 
-    // trace format, little endian: "MCT1", then u32 n_layer, n_expert_used, n_group
+    // trace format, little endian: "MCT2", then u32 n_layer, n_expert_used, n_group
     // per group: u32 device, n_expert, n_layers, the layers (u32), f64 split, split_sum, u64 group host bytes, device host bytes, alignment,
     //            u32 n_tensors, the bytes of one expert of each tensor (u64)
     // then one record per slot lookup: i32 layer, experts per token, n_ids, the ids (i32)
+    // and before the lookups of each ubatch: i32 -1, n_tokens, 3*n_seq, then per sequence i32 seq_id, first and last position
+    // "MCT1" traces have no ubatch records
     void write_trace_header(double split_sum) {
         auto u32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, trace); };
         auto u64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, trace); };
         auto f64 = [&](double   v) { fwrite(&v, sizeof(v), 1, trace); };
-        fwrite("MCT1", 1, 4, trace);
+        fwrite("MCT2", 1, 4, trace);
         u32(layers.size());
         u32(n_expert_used);
         u32(groups.size());
@@ -1515,6 +1572,57 @@ struct llama_moe_cache::impl {
         const int32_t rec[3] = { il, n_used, (int32_t) ids.size() };
         fwrite(rec, sizeof(int32_t), 3, trace);
         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
+    }
+
+    // a prompt that does not continue its sequence starts another conversation, unless another sequence is active:
+    // the experts used often in the last conversation then lose their class (see moe_cache_lru::prompt)
+    void begin_ubatch(const llama_ubatch & ubatch) {
+        std::map<llama_seq_id, std::pair<llama_pos, llama_pos>> span; // first and last position per sequence
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                auto & sp = span.try_emplace(ubatch.seq_id[i][j], ubatch.pos[i], ubatch.pos[i]).first->second;
+                sp.first  = std::min(sp.first,  ubatch.pos[i]);
+                sp.second = std::max(sp.second, ubatch.pos[i]);
+            }
+        }
+        if (trace != nullptr) {
+            std::vector<int32_t> rec = { -1, (int32_t) ubatch.n_tokens, 3*(int32_t) span.size() };
+            for (const auto & [seq, pos] : span) {
+                rec.insert(rec.end(), { seq, pos.first, pos.second });
+            }
+            fwrite(rec.data(), sizeof(int32_t), rec.size(), trace);
+        }
+
+        // a sequence starts again if it goes back by more than a draft that was not accepted
+        bool start = false;
+        for (const auto & [seq, pos] : span) {
+            const auto it = seqs.find(seq);
+            start = start || it == seqs.end() || pos.first + max_batch < it->second.end;
+        }
+        bool other = false;
+        for (const auto & [seq, st] : seqs) {
+            other = other || (span.count(seq) == 0 && n_ubatch - st.ubatch < n_ubatch_active);
+        }
+        other = other || span.size() > 1;
+        for (const auto & [seq, pos] : span) {
+            seqs[seq] = { pos.second + 1, n_ubatch };
+        }
+        n_ubatch++;
+
+        // ubatches of up to max_in_graph tokens are decode steps, larger ones of up to max_batch are planned with their tokens
+        const bool    reset   = ubatch.n_tokens > max_in_graph && start && !other;
+        const int64_t elapsed = ubatch.n_tokens > max_batch ? ubatch.n_tokens : 0;
+        if (!reset && elapsed == 0) {
+            return;
+        }
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            download(g);
+            g.lru.prompt(g.layers, elapsed, reset);
+            g.dev.host_newer = true;
+        }
     }
 
     ~impl() {
@@ -2115,6 +2223,10 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
     }
     pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
     return true;
+}
+
+void llama_moe_cache::begin_ubatch(const llama_ubatch & ubatch) {
+    pimpl->begin_ubatch(ubatch);
 }
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {

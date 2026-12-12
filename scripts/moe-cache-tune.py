@@ -23,6 +23,8 @@ import urllib.request
 logger = logging.getLogger("moe-cache-tune")
 
 MAX_BATCH = 32  # llama_moe_cache::impl::max_batch
+MAX_IN_GRAPH = 8  # llama_moe_cache::impl::max_in_graph
+N_UBATCH_ACTIVE = 8  # llama_moe_cache::impl::n_ubatch_active
 SHARES = [0.0, 0.5, 0.8, 0.9, 0.95, 0.98]
 CALIB_SHARES = [0.0, 0.5, 0.95]
 N_FIRST = 2048  # tokens per request, first run
@@ -62,7 +64,8 @@ class Group:
 def read_trace(path):
     with open(path, "rb") as f:
         data = f.read()
-    if data[:4] != b"MCT1":
+    # MCT2 adds a record with il = -1 before the lookups of each ubatch: n_tokens, then seq_id, first and last position per sequence
+    if data[:4] not in (b"MCT1", b"MCT2"):
         sys.exit(f"{path}: not a MoE cache trace")
     pos = 4
 
@@ -101,7 +104,7 @@ def concat_traces(paths):
 
 
 def trace_tokens(trace):
-    first = min(il for il, _, _ in trace[3])
+    first = min(il for il, _, _ in trace[3] if il >= 0)
     return sum(len(ids) // n_used for il, n_used, ids in trace[3] if il == first)
 
 
@@ -194,6 +197,34 @@ class ClassLRU:
         self.crf[key] = f32(self.decayed_crf(il, key) + 1.0)
         self.last_use[key] = self.clock[il]
 
+    def prompt(self, n_tokens, reset):
+        """moe_cache_lru::prompt"""
+        if reset:
+            self.crf.clear()
+        for il in self.clock:
+            self.clock[il] += n_tokens
+
+        def age(s):
+            key = self.key_of[s]
+            return self.clock[key // self.n_expert] - self.last_use[key]
+
+        unused = [s for s in range(self.n_slots) if self.key_of[s] < 0]
+        used = sorted((s for s in range(self.n_slots) if self.key_of[s] >= 0), key=age, reverse=True)
+        self.head = [-1] * self.N_CLASS
+        self.tail = [-1] * self.N_CLASS
+        for s in unused + used:
+            key = self.key_of[s]
+            x = self.decayed_crf(key // self.n_expert, key) if key >= 0 else 0.0
+            c = min(self.N_CLASS - 1, int(f32(math.log2(x)))) if x >= 1.0 else 0
+            self.prev[s] = self.tail[c]
+            self.next[s] = -1
+            if self.tail[c] >= 0:
+                self.next[self.tail[c]] = s
+            else:
+                self.head[c] = s
+            self.tail[c] = s
+            self.list_of[s] = c
+
     def is_selected(self, il, key):
         return key >= 0 and key // self.n_expert == il and self.seen[key % self.n_expert] == self.seen_gen
 
@@ -282,6 +313,24 @@ class ClassLRU:
         return len(misses), n_cpu_done
 
 
+class Sequences:
+    """the conversation boundaries of llama_moe_cache::impl::begin_ubatch"""
+
+    def __init__(self):
+        self.seqs = {}  # seq_id -> (position after its last token, last ubatch with it)
+        self.n_ubatch = 0
+
+    def begin(self, n_tokens, flat):
+        """returns (reset, prompt tokens that count as time)"""
+        span = {flat[i]: (flat[i + 1], flat[i + 2]) for i in range(0, len(flat), 3)}
+        start = any(s not in self.seqs or first + MAX_BATCH < self.seqs[s][0] for s, (first, _) in span.items())
+        other = len(span) > 1 or any(s not in span and self.n_ubatch - u < N_UBATCH_ACTIVE for s, (_, u) in self.seqs.items())
+        for s, (_, last) in span.items():
+            self.seqs[s] = (last + 1, self.n_ubatch)
+        self.n_ubatch += 1
+        return n_tokens > MAX_IN_GRAPH and start and not other, n_tokens if n_tokens > MAX_BATCH else 0
+
+
 def replay(trace, size_mib, share, skip_tokens):
     """GiB of experts uploaded and computed on the CPU per token, after skip_tokens"""
     n_layer, n_expert_used, groups, records = trace
@@ -294,10 +343,18 @@ def replay(trace, size_mib, share, skip_tokens):
         caches.append(ClassLRU(g.layers, g.n_expert, n) if n > 0 else None)
         group_of.update((il, ig) for il in g.layers)
 
-    first = min(il for il, _, _ in records)
+    first = min(il for il, _, _ in records if il >= 0)
     acc = [0] * n_layer
     tokens = seen = up = cpu = 0
+    seqs = Sequences()
     for il, n_used, ids in records:
+        if il < 0:
+            reset, elapsed = seqs.begin(n_used, ids)
+            if reset or elapsed:
+                for c in caches:
+                    if c is not None:
+                        c.prompt(elapsed, reset)
+            continue
         n_tokens = len(ids) // n_used
         if il == first:
             seen += n_tokens

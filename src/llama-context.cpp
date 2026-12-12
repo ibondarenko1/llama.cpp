@@ -1885,6 +1885,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = res;
     }
 
+    if (moe_cache && (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER)) {
+        moe_cache->begin_ubatch(ubatch);
+    }
+
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
