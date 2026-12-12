@@ -13,7 +13,13 @@ The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU compute
 
 ## Conversation boundaries
 
-The cache keeps the experts that the recent tokens used most often (a CRF with a half-life of 128 tokens). When a prompt of more than 8 tokens does not continue its sequence, it starts another conversation, and the experts used most in the last conversation would stay in the cache for hundreds of tokens. So, if no other sequence was active in the last 8 ubatches, the cache resets the CRF of all experts at that prompt: the slots keep their experts, and the experts that the new conversation does not use are evicted first. A prompt that continues its sequence, or goes back by at most 32 tokens (rejected draft tokens), does not reset the CRF. Ubatches of more than 32 tokens only read the cache, and their tokens count as time for the CRF.
+The cache tracks how often each expert runs. Its score (CRF) has a half-life of 128 tokens. A new conversation can reuse a cached prefix, so its first position need not be zero.
+
+For a prompt of more than 8 tokens, the cache resets the scores if the sequence is new or goes back by more than 32 tokens. A smaller rollback can come from rejected draft tokens. The reset is skipped if the current ubatch contains multiple sequences or another sequence was active in any of the previous 8 ubatches.
+
+The slots keep their experts. On reset, the cache orders them once by age before the prompt, oldest first. It divides age plus one by 2 for class 1 and by 4 for class 2 or higher. This gives frequently used experts a chance to serve the start of the new reply. The old counts no longer affect later hits.
+
+Ubatches of more than 32 tokens only read the cache. Their tokens still count toward score decay.
 
 ## Models larger than the RAM
 

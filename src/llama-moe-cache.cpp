@@ -154,7 +154,8 @@ struct moe_cache_lru {
 
     // a prompt of n_tokens that the cache does not see: its tokens count as time for the layers
     // reset forgets the CRF of all experts, for a prompt that starts another conversation
-    // each slot then moves to the list of the class of its CRF decayed to now, the oldest first
+    // on reset, use the old class only to order the initial victims in list 0
+    // otherwise, move each slot to its decayed class, the oldest first
     void prompt(const std::vector<int32_t> & layers, int64_t n_tokens, bool reset) {
         if (reset) {
             std::fill(crf.begin(), crf.end(), 0.0f);
@@ -163,12 +164,15 @@ struct moe_cache_lru {
             clock[il] += n_tokens;
         }
         std::vector<int32_t> unused;
-        std::vector<std::pair<int64_t, int32_t>> used; // age, slot
+        std::vector<std::pair<int64_t, int32_t>> used; // eviction rank, slot
         for (int32_t s = 0; s < n_slots; ++s) {
             if (key_of[s] < 0) {
                 unused.push_back(s);
             } else {
-                used.push_back({ clock[key_layer(key_of[s])] - last_use[key_of[s]], s });
+                const int64_t age = clock[key_layer(key_of[s])] - last_use[key_of[s]];
+                // rank by age before the prompt, with at most a 4x discount for a hot expert
+                const int64_t rank = reset ? (age - n_tokens + 1)*(4 >> std::min<int>(2, list_of[s])) : age;
+                used.push_back({ rank, s });
             }
         }
         std::stable_sort(used.begin(), used.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
@@ -190,8 +194,8 @@ struct moe_cache_lru {
         for (int32_t s : unused) {
             append(s, 0); // the empty slots lead list 0
         }
-        for (const auto & [age, s] : used) {
-            const float x = crf[key_of[s]]*decay(age);
+        for (const auto & [rank, s] : used) {
+            const float x = reset ? 0.0f : crf[key_of[s]]*decay(rank);
             append(s, x >= 1.0f ? class_of_crf(x) : 0);
         }
     }

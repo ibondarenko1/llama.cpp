@@ -204,12 +204,13 @@ class ClassLRU:
         for il in self.clock:
             self.clock[il] += n_tokens
 
-        def age(s):
+        def rank(s):
             key = self.key_of[s]
-            return self.clock[key // self.n_expert] - self.last_use[key]
+            age = self.clock[key // self.n_expert] - self.last_use[key]
+            return (age - n_tokens + 1) * (4 >> min(2, self.list_of[s])) if reset else age
 
         unused = [s for s in range(self.n_slots) if self.key_of[s] < 0]
-        used = sorted((s for s in range(self.n_slots) if self.key_of[s] >= 0), key=age, reverse=True)
+        used = sorted((s for s in range(self.n_slots) if self.key_of[s] >= 0), key=rank, reverse=True)
         self.head = [-1] * self.N_CLASS
         self.tail = [-1] * self.N_CLASS
         for s in unused + used:
